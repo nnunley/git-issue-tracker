@@ -222,6 +222,24 @@ test_markdown_hrule_survives_roundtrip() {
         "Body content after a markdown --- rule survives export/import"
 }
 
+test_export_with_no_ids_exports_every_issue() {
+    local a b exported errors
+    a=$(create_test_issue "First issue")
+    b=$(create_test_issue "Second issue")
+
+    exported=$(git issue export 2>/dev/null)
+    errors=$(git issue export 2>&1 >/dev/null)
+    assert_equals "0" "$(grep -c 'not found' <<< "$errors")" \
+        "export with no ids reports no missing command or issue"
+
+    git update-ref -d "refs/notes/issue-$a"
+    git update-ref -d "refs/notes/issue-$b"
+    local import_output
+    import_output=$(echo "$exported" | git issue import 2>&1)
+    assert_contains "Imported 2 issues" "$import_output" \
+        "export with no ids carries every issue"
+}
+
 # Main
 main() {
     echo -e "${BLUE}Content Safety Tests${NC}"
@@ -238,6 +256,7 @@ main() {
     run_test "control bytes stripped, columns stable" test_control_bytes_stripped_and_columns_stable
     run_test "trailing prose stays in body" test_trailing_prose_stays_in_body
     run_test "markdown --- survives roundtrip" test_markdown_hrule_survives_roundtrip
+    run_test "export with no ids exports every issue" test_export_with_no_ids_exports_every_issue
 
     echo ""
     echo "================================="

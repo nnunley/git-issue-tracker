@@ -1794,7 +1794,7 @@ export_issues() {
         # Export all issues
         local refs=($(list_all_issues))
         for ref in "${refs[@]}"; do
-            local id=$(get_issue_id_from_ref "$ref")
+            local id=$(extract_issue_id "$ref")
             issue_ids+=("$id")
         done
     fi
