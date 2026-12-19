@@ -348,6 +348,26 @@ test_push_naming_issue_ref() {
         "$rc" "$named" "$other"
 }
 
+# Under a hook manager (prek, pre-commit) the hook runs as pre-push.legacy
+# behind a shim. Like theirs, this shim marks the legacy hook as running and
+# refuses to run again inside it, so a nested push that runs hooks is refused:
+# the issue note and the commit notes must still reach the remote
+test_push_under_hook_manager_shim() {
+    setup_pair t7h
+    cd "$A"
+    local hooks id rc
+    hooks=$(git rev-parse --git-path hooks)
+    mv "$hooks/pre-push" "$hooks/pre-push.legacy"
+    printf '#!/bin/sh\n[ -n "$SHIM_RUNNING_LEGACY" ] && { echo "shim: nested push refused" >&2; exit 1; }\nSHIM_RUNNING_LEGACY=1 exec "$(dirname "$0")/pre-push.legacy" "$@"\n' > "$hooks/pre-push"
+    chmod +x "$hooks/pre-push"
+    id=$(new_issue "Behind a shim")
+    git notes add -m "a commit note" HEAD
+    commit_and_push; rc=$?
+    check push_under_hook_manager_shim test "$rc" = 0 -a -n "$id" \
+        -a "$(remote_sha "$id")" = "$(ref_sha "$id")" \
+        -a "$(git --git-dir="$R" rev-parse -q --verify refs/notes/commits)" = "$(git rev-parse refs/notes/commits)"
+}
+
 test_post_merge_runs_sync() {
     setup_pair t7e
     local id

@@ -61,8 +61,8 @@ ORIGINAL_GIT_DIR=""
 
 # Detect storage backend (git or XDG bare repo)
 detect_storage_backend() {
-    # Only use git mode if we have a local .git directory
-    if [[ -d ".git" ]] || [[ -f ".git" ]]; then
+    # Only use git mode if we detect that we are within a repository
+    if git rev-parse --git-dir > /dev/null 2>/dev/null; then
         STORAGE_TYPE="git"
         gi_info "${BLUE}Using current git repository${NC}"
     else

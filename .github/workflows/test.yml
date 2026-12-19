@@ -292,8 +292,16 @@ jobs:
         git config --global user.name "Test User"
         git config --global user.email "test@example.com"
 
+    # Pinned: RFC Conformance is a required check on main, so a push to
+    # llm-rfc-skill must not be able to turn every PR here red. Move the pin
+    # on purpose, in its own PR, after rfc-check docs/rfc passes against it.
     - name: Clone RFC tooling
-      run: git clone --depth 1 https://github.com/nnunley/llm-rfc-skill /tmp/llm-rfc-skill
+      env:
+        LLM_RFC_SKILL_REV: 6bb9134c0f75362f15629efb995f4dc7c2aa487d
+      run: |
+        git init -q /tmp/llm-rfc-skill
+        git -C /tmp/llm-rfc-skill fetch -q --depth 1 https://github.com/nnunley/llm-rfc-skill "$LLM_RFC_SKILL_REV"
+        git -C /tmp/llm-rfc-skill checkout -q FETCH_HEAD
 
     - name: Install Emacs (the magit RFC's core transcripts run emacs --batch)
       run: sudo apt-get update && sudo apt-get install -y emacs-nox
