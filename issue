@@ -8,6 +8,7 @@ updated: 2026-12-19T23:38:28Z
 author: Norman Nunley, Jr
 assignee: Norman Nunley, Jr
 hash_source: content
+issue_type: feature
 description: `git issue delete <id>` should exist, and it should only run after a person confirms it at the terminal.
  
  Today the only way to remove an issue is raw ref surgery. The issue's `refs/notes/issue-<id>` must go on the remote and locally, along with its `refs/issue-remotes/<remote>/issue-<id>` tracking ref, in every clone; otherwise the next sync brings it back. I just did that for ten test fixtures that had leaked into this tracker.
