@@ -1,0 +1,23 @@
+id: 63ae21c
+v: 2
+title: feat: git issue delete, confirmed at the terminal, with no force flag
+status: open
+priority: medium
+created: 2026-12-19T23:38:28Z
+updated: 2026-12-19T23:38:28Z
+author: Norman Nunley, Jr
+assignee: Norman Nunley, Jr
+hash_source: content
+description: `git issue delete <id>` should exist, and it should only run after a person confirms it at the terminal.
+ 
+ Today the only way to remove an issue is raw ref surgery. The issue's `refs/notes/issue-<id>` must go on the remote and locally, along with its `refs/issue-remotes/<remote>/issue-<id>` tracking ref, in every clone; otherwise the next sync brings it back. I just did that for ten test fixtures that had leaked into this tracker.
+ 
+ The command should:
+ 
+ - show the issue's title and status, then ask the person to type the id to confirm;
+ - refuse, with a non-zero exit, when stdin or stderr is not a terminal;
+ - have no `--force` or `--yes` flag, so no script or agent can delete without a person present;
+ - delete the local ref, the tracking refs and the ref on each configured remote in one step, reporting each;
+ - warn about edges that name the issue in other issues' headers, since deleting it leaves those dangling.
+ 
+ Other clones still hold the deleted ref and can push it back. The command should say so. Sync should also not resurrect an issue whose tracking ref was deleted.
