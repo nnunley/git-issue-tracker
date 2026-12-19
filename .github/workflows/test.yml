@@ -9,24 +9,34 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    
+
+    # Each version runs in the official bash image, so `#!/usr/bin/env bash`
+    # really is that version. Edit this list freely: branch protection
+    # requires only the "CI OK" job below, not these job names.
     strategy:
+      fail-fast: false
       matrix:
-        bash-version: ['4.4', '5.0', '5.1']
-    
+        bash-version: ['4.4', '5.0', '5.1', '5.2']
+
     name: Test with Bash ${{ matrix.bash-version }}
-    
+    container: bash:${{ matrix.bash-version }}
+
     steps:
+    # The image is Alpine: add GNU tools so only the bash version differs
+    # from a stock Linux runner
+    - name: Install tools
+      run: apk add --no-cache git make coreutils gawk sed grep findutils diffutils util-linux ncurses
+
     - uses: actions/checkout@v3
-    
-    - name: Setup Bash ${{ matrix.bash-version }}
+
+    - name: Check the bash version under test
       run: |
-        if [ "${{ matrix.bash-version }}" != "$(bash --version | head -n1 | cut -d' ' -f4 | cut -d'(' -f1)" ]; then
-          echo "Setting up Bash ${{ matrix.bash-version }}"
-          # For different bash versions, we'll use the system bash
-          # In real scenarios, you might want to install specific versions
-        fi
-    
+        bash --version | head -1
+        case "$(bash -c 'echo $BASH_VERSION')" in
+          "${{ matrix.bash-version }}".*) ;;
+          *) echo "expected bash ${{ matrix.bash-version }}"; exit 1 ;;
+        esac
+
     - name: Set up Git
       run: |
         git config --global user.name "Test User"
@@ -79,12 +89,6 @@ jobs:
     - name: Run install layout smoke test
       run: ./tests/test_install_layout.sh
 
-    - name: Install Emacs
-      run: sudo apt-get update && sudo apt-get install -y emacs-nox
-
-    - name: Run Elisp core tests
-      run: make test-emacs-core
-
     - name: Test in clean repository
       run: |
         mkdir -p /tmp/test-clean-repo
@@ -136,6 +140,15 @@ jobs:
 
     - name: Run UI tests
       run: GIT_ISSUE_EMACS_SCRATCH=$HOME/.cache/git-issue-emacs make test-emacs-ui
+
+    # After the UI tests, which use their own HOME: the core tests need an
+    # identity in the real one
+    - name: Run Elisp core tests
+      run: |
+        git config --global user.name "Test User"
+        git config --global user.email "test@example.com"
+        git config --global init.defaultBranch main
+        make test-emacs-core
 
   security-check:
     runs-on: ubuntu-latest
@@ -352,3 +365,19 @@ jobs:
           done
         } >> "$GITHUB_STEP_SUMMARY"
       shell: bash
+  # The one check branch protection requires. Add, rename or re-matrix the
+  # jobs above freely; list each job in `needs` and nothing else changes.
+  ci-ok:
+    name: CI OK
+    if: always()
+    needs: [test, emacs-ui, security-check, compatibility-check, performance-test, rfc-conformance]
+    runs-on: ubuntu-latest
+    steps:
+    - name: Every job succeeded
+      run: |
+        for result in ${{ join(needs.*.result, ' ') }}; do
+          if [ "$result" != success ]; then
+            echo "a required job ended with: $result"
+            exit 1
+          fi
+        done
