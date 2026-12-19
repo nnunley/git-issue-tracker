@@ -1,0 +1,15 @@
+id: 3f9f340
+v: 2
+title: tests: XDG-mode tests leave tracker repos in the real data directory
+status: open
+priority: medium
+created: 2026-12-19T23:32:21Z
+updated: 2026-12-19T23:32:21Z
+author: Norman Nunley, Jr
+assignee: Norman Nunley, Jr
+hash_source: content
+description: The XDG-mode tests write tracker repos into the real data directory, and nothing removes them.
+ 
+ `tests/test_hooks_sync.sh:144` and `tests/test_plumbing_optimizations.sh:160` each `cd` into a fresh non-repo directory such as `/tmp/git-issue-xdg-test-$$` and run `git issue`. Outside a git repo, git-issue stores issues under `${XDG_DATA_HOME:-…}/git-issue/<dirname>.git` (`bin/git-issue:74-77`), and neither test points `XDG_DATA_HOME` at a temporary directory. Every run leaves one more repo behind: my `~/.local/share/git-issue/` holds 24 `git-issue-xdg-sync-test-*.git` and 17 `git-issue-xdg-test-*.git`.
+ 
+ Fix: in both tests, export `XDG_DATA_HOME` to a directory under the test's own temp root and remove it in cleanup; a check that the real data directory gained no entry would keep it fixed. Another 17 leftovers there (`critic_not_in_tree`, `declare_rev_none` and others) come from somewhere I haven't traced yet.
