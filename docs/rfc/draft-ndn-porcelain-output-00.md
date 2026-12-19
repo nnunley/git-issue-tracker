@@ -244,7 +244,9 @@ $ git issue scan-commits --porcelain | awk -F'\t' -v a="$a" '{print length($1), 
 
 `setup-sync status` MUST emit `key`, `value` pairs, tab-separated, with
 the keys `enabled`, `post-merge-hook`, `pre-push-hook`, `auto-fetch`
-(each `true` or `false`) and `issue-notes` (a count), in that order.
+(each `true` or `false`), `issue-notes` (a count) and `unsafe-fetch`
+(`true` when a configured fetch refspec writes a remote's issues over
+local `refs/notes/` refs, otherwise `false`), in that order.
 [R-kv-line] `repo list` already has a contractual line format
 (draft-ndn-multi-project-registry-02, requirement `R-list-missing`);
 `--porcelain`
@@ -261,6 +263,7 @@ post-merge-hook false
 pre-push-hook false
 auto-fetch false
 issue-notes 1
+unsafe-fetch false
 ```
 
 ### Show
