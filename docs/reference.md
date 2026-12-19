@@ -13,7 +13,10 @@ Every command, field and integration, section by section. For a walkthrough, rea
 | `git issue statuses` | Show configured statuses and allowed transitions |
 | `git issue comment <id> <text>` | Add comment to issue |
 | `git issue link <id> <commit>` | Link issue to commit |
-| `git issue setup-sync [enable\|disable\|status]` | Configure automatic git notes sync |
+| `git issue setup-sync [enable [<remote>...]\|disable\|status]` | Configure automatic git notes sync |
+| `git issue sync [<remote>]` | Fetch each remote's issues and merge them with yours |
+| `git issue resolve <id> [--remote <r>] <field>=<value>...` | Merge an issue in conflict, choosing each conflicting field's value |
+| `git issue log <id> [--porcelain]` | Show an issue's history: each commit's date, committer and the fields it changed |
 | `git issue dep add <from> <type> <to>` | Add dependency between issues |
 | `git issue dep rm <from> <type> <to>` | Remove dependency |
 | `git issue dep list [<id>]` | Show dependencies for an issue |
@@ -248,15 +251,45 @@ git issue setup-sync disable
 ```
 
 **What automatic sync does:**
-- **Auto-fetch**: Issue notes sync when you `git pull` or `git merge`
-- **Auto-push**: Issue notes sync when you `git push` commits
+- **Auto-fetch**: after `git pull` or `git merge`, the post-merge hook runs
+  `git issue sync` for the branch's remote
+- **Auto-push**: `git push` also pushes the issues that changed since the
+  remote's copy was last seen, without force. If the remote's copy of an
+  issue has moved on, the push is refused like a diverged branch: the hook
+  names the issues and says to run `git issue sync <remote>`, and the whole
+  push fails. `GIT_ISSUE_PUSH_SOFT=1 git push` warns instead and pushes the
+  code anyway
 - **Zero friction**: Works transparently with normal git workflow
 - **Team collaboration**: Everyone stays in sync automatically
 
+**How sync merges.** A fetch writes a remote's issues to
+`refs/issue-remotes/<remote>/issue-<id>`, never over your own
+`refs/notes/issue-<id>`. `git issue sync [<remote>]` then integrates each
+issue that differs, the way git merges a branch, and prints one line per issue:
+
+- `new <id>`: an issue only the remote had;
+- `fast-forward <id>`: only the remote changed it;
+- `merged <id>`: both changed it, and the merge commit has both as parents.
+  A field one side changed takes that side's value, `updated:` takes the
+  later value, list fields (`labels`, `blocks`, `depends_on`, `parent_of`,
+  `relates_to`, `waits_for`) merge as sets, and comments are the union of
+  both sides;
+- `conflict <id> <field>...`: both changed a field to different values. The
+  issue is left as it is, and nothing is dropped;
+- `collision <id> "<title>" "<title>"`: two different issues got the same id.
+  Neither is changed.
+
+`sync` exits 1 when any issue is in conflict or collides. A conflicted issue
+shows a `Conflict with <remote>:` block in `git issue show`, with one
+`field: yours | theirs` line per field, and `git issue list` marks it `!` in
+place of `#`. `git issue resolve <id> <field>=<value>...` writes the merge,
+taking your value for each conflicting field; it refuses (exit 2) until every
+conflicting field has one.
+
 **Manual sync (if auto-sync disabled):**
 ```bash
-# Fetch issue notes from remote
-git fetch origin 'refs/notes/*:refs/notes/*'
+# Fetch each remote's issues and merge them
+git issue sync origin
 
 # Push issue notes to remote  
 git push origin 'refs/notes/issue-*'

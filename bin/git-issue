@@ -49,6 +49,7 @@ require_awk_file() {
 STATUSES=()
 STATUS_MODE="permissive"
 PRIORITIES=("low" "medium" "high" "critical")
+ISSUE_TYPES=("bug" "feature" "task" "epic" "chore" "molecule" "gate")
 
 # Storage backend detection  
 STORAGE_TYPE=""
@@ -60,8 +61,8 @@ ORIGINAL_GIT_DIR=""
 
 # Detect storage backend (git or XDG bare repo)
 detect_storage_backend() {
-    # Only use git mode if we have a local .git directory
-    if [[ -d ".git" ]] || [[ -f ".git" ]]; then
+    # Only use git mode if we detect that we are within a repository
+    if git rev-parse --git-dir > /dev/null 2>/dev/null; then
         STORAGE_TYPE="git"
         gi_info "${BLUE}Using current git repository${NC}"
     else
@@ -278,6 +279,9 @@ usage() {
     echo "  deps [<id>] [--dot]                      Show dependency graph (text or Graphviz DOT)"
     echo "  migrate-status                                                              Migrate issue data from state→status"
     echo "  setup-sync [enable|disable|status]     Configure automatic git notes sync"
+    echo "  sync [<remote>]                         Fetch issues and merge them with each remote's copies"
+    echo "  resolve <id> [--remote <r>] <field>=<value>...  Merge an issue in conflict, choosing each field's value"
+    echo "  log <id>                                Show an issue's history: who changed what, when"
     echo "  repo add [--force] <name> <path>        Register a repository in the global registry"
     echo "  repo list                               List registered repositories as '<name> <path>'"
     echo "  repo rm <name>                          Forget a repository (contents untouched)"
@@ -309,27 +313,44 @@ get_issue_ref() {
     echo "refs/notes/issue-$1"
 }
 
-# Read issue data using git plumbing
-read_issue_data() {
-    local id="$1"
-    local ref=$(get_issue_ref "$id")
+# A remote's copy of an issue: fetch writes it here, never over the local ref
+gi_tracking_ref() {
+    echo "refs/issue-remotes/$1/issue-$2"
+}
 
-    # Get the tree hash from the ref's commit
-    local tree_hash
-    tree_hash=$(git cat-file -p "$ref" 2>/dev/null | grep "^tree" | cut -d' ' -f2) || return 1
+# A fetch refspec that writes a remote's issues over local ones: the forced
+# +refs/notes/*:refs/notes/* older versions installed, or any refspec whose
+# destination is the issue refs (git config value pattern, ERE)
+GI_UNSAFE_FETCH_RE=':refs/notes/(\*|issue-\*)$'
 
-    # Tree should contain exactly one blob named "issue"
-    local blob_hash
-    blob_hash=$(git ls-tree "$tree_hash" 2>/dev/null | awk '$4 == "issue" {print $3}')
+# The fetch refspec that fills a remote's tracking namespace
+gi_tracking_refspec() {
+    echo "+refs/notes/issue-*:refs/issue-remotes/$1/issue-*"
+}
 
+# The commit an issue's ref points at, or nothing when the issue is absent.
+gi_ref_commit() {
+    git rev-parse -q --verify "$(get_issue_ref "$1")^{commit}" 2>/dev/null || true
+}
+
+# The issue document stored in one commit: its "issue" blob, or (legacy
+# notes) the last blob in its tree.
+read_issue_at() {
+    local commit="$1" blob_hash
+    blob_hash=$(git rev-parse -q --verify "$commit:issue" 2>/dev/null)
     if [[ -z "$blob_hash" ]]; then
-        # Fallback: legacy format where blob is named after a commit SHA
-        # If multiple blobs exist, take the first one (most recent is last in tree)
-        blob_hash=$(git ls-tree "$tree_hash" 2>/dev/null | tail -1 | awk '{print $3}')
+        blob_hash=$(git ls-tree "$commit" 2>/dev/null | tail -1 | awk '{print $3}')
     fi
-
     [[ -z "$blob_hash" ]] && return 1
     git cat-file -p "$blob_hash" 2>/dev/null || return 1
+}
+
+# Read issue data using git plumbing
+read_issue_data() {
+    local commit
+    commit=$(gi_ref_commit "$1")
+    [[ -n "$commit" ]] || return 1
+    read_issue_at "$commit"
 }
 
 # Note format: 2 when line 2 is the marker "v: 2", else 1 (R-format-marker).
@@ -406,9 +427,17 @@ _issue_tsv_stream() {
 }
 
 # Write issue data using git plumbing (hash-object + mktree + commit-tree + update-ref)
+# write_issue_data <id> <data> <expected>: <expected> is the commit the edit
+# was computed from, or empty to create. The ref moves only if it still
+# points there (update-ref's old value; the zero oid means "must not
+# exist"), so a concurrent write is never overwritten: a mismatch returns
+# GI_STALE (75) and writes nothing. Edits go through gi_edit, which retries.
+GI_STALE=75
+GI_ZERO_OID=0000000000000000000000000000000000000000
 write_issue_data() {
     local id="$1"
     local data="$2"
+    local expected="$3"
     local ref=$(get_issue_ref "$id")
 
     # Every write emits format 2: the note is canonicalized (and a format-1
@@ -432,21 +461,50 @@ write_issue_data() {
     local tree_hash
     tree_hash=$(printf "100644 blob %s\tissue\n" "$blob_hash" | git mktree)
 
-    # Create commit pointing to the tree (with parent if ref exists)
+    # Commit on top of the expected parent (none for a create), with a
+    # message that names the change ("status: open → closed; comment")
     local commit_hash
-    local parent
-    parent=$(git rev-parse --verify "$ref" 2>/dev/null) || true
-    if [[ -n "$parent" ]]; then
-        commit_hash=$(git commit-tree "$tree_hash" -p "$parent" -m "Update issue $id" </dev/null)
+    if [[ -n "$expected" ]]; then
+        local message
+        message=$(_gi_change_summary "$(read_issue_at "$expected")" "$data")
+        commit_hash=$(git commit-tree "$tree_hash" -p "$expected" -m "${message:-Update issue $id}" </dev/null)
     else
         commit_hash=$(git commit-tree "$tree_hash" -m "Create issue $id" </dev/null)
     fi
 
-    # Point the ref at the new commit
-    git update-ref "$ref" "$commit_hash"
+    # Move the ref only from the expected commit
+    git update-ref "$ref" "$commit_hash" "${expected:-$GI_ZERO_OID}" 2>/dev/null || return $GI_STALE
 
     # Trigger auto-gc (no-op when below threshold, background by default)
     git gc --auto 2>/dev/null &
+}
+
+# gi_edit <id> <transform> [args...]: apply one edit to an issue without
+# losing a concurrent one. <transform> gets the current document as $1 (the
+# rest of the args after it) and prints the new document; a nonzero exit
+# aborts the edit with that status. A result equal to the document writes
+# nothing. When another write lands between the read and the write, the
+# edit is re-applied to the newer document, up to 10 times.
+gi_edit() {
+    local id="$1" transform="$2"
+    shift 2
+    local attempt commit data new rc
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        commit=$(gi_ref_commit "$id")
+        [[ -n "$commit" ]] || { echo -e "${RED}Issue #$id not found${NC}" >&2; return 1; }
+        data=$(read_issue_at "$commit") || return 1
+        new=$("$transform" "$data" "$@") || return $?
+        [[ "$new" == "$data" ]] && return 0
+        rc=0
+        write_issue_data "$id" "$new" "$commit" || rc=$?   # not bare: set -e would end the command on a lost race
+        [[ $rc -eq $GI_STALE ]] || return $rc
+        # Randomized backoff, doubling per attempt up to 1.6 s, so writers
+        # contending for one issue spread out
+        local ms=$((RANDOM % (100 << (attempt < 4 ? attempt : 4))))
+        sleep "$((ms / 1000)).$(printf '%03d' $((ms % 1000)))"
+    done
+    echo -e "${RED}Error: issue $id kept changing; edit not applied${NC}" >&2
+    return $GI_STALE
 }
 
 # List all issues (always git refs now)
@@ -593,6 +651,46 @@ $comments"
     printf '%s' "$out"
 }
 
+# gi_diff_docs <old> <new>: the changes from one issue document to another
+# (files, canonical format 2), one per line: "field: old → new",
+# "field: + new", "field: - old", "description changed", "comment"
+gi_diff_docs() {
+    awk -f "$(require_awk_file diff_doc.awk)" "$1" "$2"
+}
+
+# _gi_change_summary <old document> <new document>: the changes joined by
+# "; ", for a commit message (a format-1 old document is canonicalized
+# first, so an upgrade alone is not reported as changes)
+_gi_change_summary() {
+    local old="$1" new="$2"
+    [[ "$(note_format "$old")" == 1 ]] && old=$(_gi_to_format_2 "$old")
+    gi_diff_docs <(printf '%s\n' "$old") <(printf '%s\n' "$new") | awk '{ printf "%s%s", (NR > 1 ? "; " : ""), $0 }'
+}
+
+# Header fields that hold comma-separated sets (merged element by element)
+GI_LIST_FIELDS="labels blocks depends_on parent_of relates_to waits_for"
+
+# gi_merge_docs <base> <local> <remote> <conflicts>: three-way merge of the
+# issue documents in those files (either note format). Prints the merged
+# canonical document; exits 0 when clean, 1 when <conflicts> holds records
+# ("field: <name>", "local: <value>", "remote: <value>"), in which case the
+# document carries the local value of each conflicting field.
+gi_merge_docs() {
+    local base="$1" local_doc="$2" remote="$3" conflicts="$4"
+    local d f src
+    d=$(mktemp -d "${TMPDIR:-/tmp}/git-issue-merge.XXXXXX") || return 2
+    for f in base local remote; do
+        case "$f" in base) src="$base" ;; local) src="$local_doc" ;; remote) src="$remote" ;; esac
+        printf '%s\n' "$(_gi_to_format_2 "$(cat "$src")")" > "$d/$f"
+    done
+    : > "$conflicts"
+    local rc=0
+    awk -f "$(require_awk_file merge_doc.awk)" -v LIST_FIELDS="$GI_LIST_FIELDS" -v CONFLICTS="$conflicts" \
+        "$d/base" "$d/local" "$d/remote" || rc=$?
+    rm -f "$d/base" "$d/local" "$d/remote"; rmdir "$d"
+    return $rc
+}
+
 # Raw value of a header field with continuation lines unfolded (joined by
 # newline, leading space stripped). Empty if absent.
 get_field_raw() {
@@ -624,9 +722,10 @@ create_issue() {
     # Generate hash ID
     local id=$(generate_issue_id "$title" "$author" "$timestamp")
     
-    # Check for conflicts (rare but possible)
+    # Check for conflicts (rare but possible), against remotes' copies too:
+    # an id another clone already pushed would collide at the next sync
     local attempts=0
-    while issue_exists "$id" && [[ $attempts -lt 100 ]]; do
+    while { issue_exists "$id" || [[ -n "$(git for-each-ref --count=1 --format=x "refs/issue-remotes/*/issue-$id" 2>/dev/null)" ]]; } && [[ $attempts -lt 100 ]]; do
         # stderr: `create --porcelain' writes the new id to stdout, and a
         # notice mixed in there would be read as data.
         echo "⚠️  Hash collision detected for $id, regenerating..." >&2
@@ -664,7 +763,10 @@ hash_source: content"
 description: $(gi_fold "$description")"
     fi
 
-    write_issue_data "$id" "$issue_data"
+    if ! write_issue_data "$id" "$issue_data" ""; then
+        echo -e "${RED}Error: issue $id was created concurrently; not written${NC}" >&2
+        return 1
+    fi
 
     if [[ -n "${GIT_ISSUE_PORCELAIN:-}" ]]; then
         printf '%s\n' "$id"
@@ -691,6 +793,10 @@ list_issues() {
         echo ""
     fi
 
+    # Issues in conflict with a remote are marked "!" in place of "#"
+    local conflicted=" "
+    [[ -z "${GIT_ISSUE_PORCELAIN:-}" ]] && conflicted=" $(gi_conflicted | awk '{print $2}' | tr '\n' ' ')"
+
     # Batch-read all issues, extract fields via awk (3 git processes total)
     _issue_tsv_stream | while IFS=$'\037' read -r id status_val title priority assignee role depends_on updated blocks parent_of relates_to; do
         if [[ -n "${GIT_ISSUE_PORCELAIN:-}" ]]; then
@@ -712,7 +818,9 @@ list_issues() {
 
         # Format output. %b interprets the color escapes; content fields go
         # through %s so stored backslash sequences are NOT interpreted.
-        printf '%b#%s [%s] %s (P: %s)' "$color" "$id" "$status_val" "$title" "$priority"
+        local mark="#"
+        [[ "$conflicted" == *" $id "* ]] && mark="!"
+        printf '%b%s%s [%s] %s (P: %s)' "$color" "$mark" "$id" "$status_val" "$title" "$priority"
         [ -n "$role" ] && printf ' [%s]' "$role"
         [ -n "$assignee" ] && printf ' → %s' "$assignee"
         printf '%b\n' "$NC"
@@ -765,6 +873,7 @@ show_issue() {
         _porcelain_show "$data"
         return 0
     fi
+    _gi_show_conflicts "$id"
     local fmt=$(note_format "$data")
     local front_matter=$(parse_front_matter "$data")
     local comments=$(parse_comment_records "$data" "$fmt" | sed 's/^ //')
@@ -877,18 +986,30 @@ update_issue() {
         description)
             # Accept any value for description
             ;;
-        blocks|depends_on|parent_of|relates_to)
-            # Accept comma-separated issue IDs
+        issue_type)
+            if [[ ! " ${ISSUE_TYPES[*]} " =~ " ${value} " ]]; then
+                echo -e "${RED}Invalid issue type: $value${NC}" >&2
+                echo "Valid issue types: ${ISSUE_TYPES[*]}" >&2
+                return 1
+            fi
+            ;;
+        blocks|depends_on|parent_of|relates_to|labels|external_ref)
+            # Accept comma-separated values
             ;;
         *)
             echo -e "${RED}Invalid field: $field${NC}" >&2
-            echo "Valid fields: status, priority, assignee, role, title, description, blocks, depends_on, parent_of, relates_to" >&2
+            echo "Valid fields: status, priority, assignee, role, title, description, issue_type, labels, external_ref, blocks, depends_on, parent_of, relates_to" >&2
             return 1
             ;;
     esac
     
-    # Get current data
-    data=$(read_issue_data "$id")
+    gi_edit "$id" _tx_update_issue "$field" "$value" "$timestamp"
+}
+
+# update_issue's edit: <data> <field> <value> <timestamp> -> new document
+_tx_update_issue() {
+    local data="$1" field="$2" value="$3" timestamp="$4"
+    local updated_data
 
     if [[ "$field" == "description" ]]; then
         # Description is a folded top-block header in format 2. Rebuild the
@@ -935,8 +1056,7 @@ $comments"
         ')
     fi
 
-    # Save updated data
-    write_issue_data "$id" "$updated_data"
+    printf '%s\n' "$updated_data"
 }
 
 # Update issue using git-style flags
@@ -957,6 +1077,7 @@ update_issue_with_flags() {
     local status_val="" priority="" assignee="" description=""
     local role_val="__unset__" title_val="__unset__"
     local blocks="" depends_on="" parent_of="" relates_to=""
+    local issue_type="" labels="" external_ref=""
     local has_updates=false
 
     # Parse git-style flags
@@ -1002,7 +1123,20 @@ update_issue_with_flags() {
                 relates_to="${1#*=}"
                 has_updates=true
                 ;;
-            --status|--priority|--assignee|--role|--title|--description|--blocks|--depends-on|--parent-of|--relates-to)
+            --issue-type=*)
+                issue_type="${1#*=}"
+                has_updates=true
+                ;;
+            --labels=*)
+                labels="${1#*=}"
+                has_updates=true
+                ;;
+            --external-ref=*|--external-refs=*)
+                # external_ref holds one reference or a comma-separated list
+                external_ref="${1#*=}"
+                has_updates=true
+                ;;
+            --status|--priority|--assignee|--role|--title|--description|--blocks|--depends-on|--parent-of|--relates-to|--issue-type|--labels|--external-ref|--external-refs)
                 if [[ $# -lt 2 ]]; then
                     echo -e "${RED}Error: $1 requires a value${NC}" >&2
                     return 1
@@ -1018,12 +1152,15 @@ update_issue_with_flags() {
                     --depends-on) depends_on="$2"; has_updates=true ;;
                     --parent-of) parent_of="$2"; has_updates=true ;;
                     --relates-to) relates_to="$2"; has_updates=true ;;
+                    --issue-type) issue_type="$2"; has_updates=true ;;
+                    --labels) labels="$2"; has_updates=true ;;
+                    --external-ref|--external-refs) external_ref="$2"; has_updates=true ;;
                 esac
                 shift
                 ;;
             *)
                 echo -e "${RED}Error: Unknown flag '$1'${NC}" >&2
-                echo "Valid flags: --status, --priority, --assignee, --role, --title, --description, --blocks, --depends-on, --parent-of, --relates-to" >&2
+                echo "Valid flags: --status, --priority, --assignee, --role, --title, --description, --issue-type, --labels, --external-ref, --external-refs, --blocks, --depends-on, --parent-of, --relates-to" >&2
                 return 1
                 ;;
         esac
@@ -1032,7 +1169,7 @@ update_issue_with_flags() {
 
     if [[ "$has_updates" == "false" ]]; then
         echo -e "${RED}Error: No update flags provided${NC}" >&2
-        echo "Use --status, --priority, --assignee, --role, --title, --description, --blocks, --depends-on, --parent-of, or --relates-to" >&2
+        echo "Use --status, --priority, --assignee, --role, --title, --description, --issue-type, --labels, --external-ref, --external-refs, --blocks, --depends-on, --parent-of, or --relates-to" >&2
         return 1
     fi
 
@@ -1065,6 +1202,12 @@ update_issue_with_flags() {
                echo "Valid priorities: low, medium, high, critical" >&2
                return 1 ;;
         esac
+    fi
+
+    if [[ -n "$issue_type" && ! " ${ISSUE_TYPES[*]} " =~ " ${issue_type} " ]]; then
+        echo -e "${RED}Error: Invalid issue type '$issue_type'${NC}" >&2
+        echo "Valid issue types: ${ISSUE_TYPES[*]}" >&2
+        return 1
     fi
 
     # Update using legacy function for each field
@@ -1142,6 +1285,17 @@ update_issue_with_flags() {
         update_issue "$id" "description" "$description"
         changes="${changes}description=updated "
     fi
+    local _f _v
+    for _f in issue_type labels external_ref; do
+        _v="${!_f}"
+        [[ -z "$_v" ]] && continue
+        if [[ "$(_current_val "$_f")" == "$_v" ]]; then
+            echo -e "${YELLOW}Issue #$id already has $_f '$_v'${NC}" >&2
+        else
+            update_issue "$id" "$_f" "$_v"
+            changes="${changes}$_f=$_v "
+        fi
+    done
     if [[ -n "$blocks" ]]; then
         update_issue "$id" "blocks" "$blocks"
         changes="${changes}blocks=$blocks "
@@ -1220,7 +1374,7 @@ setup_sync() {
     
     case "$action" in
         enable)
-            setup_sync_enable
+            setup_sync_enable "${@:2}"
             ;;
         disable)
             setup_sync_disable
@@ -1232,7 +1386,7 @@ setup_sync() {
             # This branch is a usage *error* (it returns 1), so the usage
             # goes to stderr with it -- R-plain-stdout.
             {
-                echo "Usage: git issue setup-sync [enable|disable|status]"
+                echo "Usage: git issue setup-sync [enable [<remote>...]|disable|status]"
                 echo ""
                 echo "Commands:"
                 echo "  enable   Install git hooks for automatic notes sync"
@@ -1312,9 +1466,31 @@ setup_sync_enable() {
     git config git-issue.sync.enabled true
     echo -e "${GREEN}✓ Enabled automatic notes sync in git config${NC}"
     
-    # Configure automatic notes fetching
-    git config --add remote.origin.fetch '+refs/notes/*:refs/notes/*' 2>/dev/null || true
-    echo -e "${GREEN}✓ Configured automatic notes fetching${NC}"
+    # Fetch each remote's issues into its tracking namespace, never over
+    # local issue refs, and drop any refs/notes/ refspec an older version
+    # installed (it overwrote unpushed local edits on every fetch)
+    local remotes=("$@") r
+    [[ ${#remotes[@]} -eq 0 ]] && remotes=($(git remote))
+    for r in "${remotes[@]}"; do
+        if git config --get-all "remote.$r.fetch" 2>/dev/null | grep -qE "$GI_UNSAFE_FETCH_RE"; then
+            git config --unset-all "remote.$r.fetch" "$GI_UNSAFE_FETCH_RE"
+            echo -e "${GREEN}✓ Removed the refs/notes/ fetch refspec from $r (it overwrote local issues)${NC}"
+        fi
+        if [[ -z "$(git config --get "remote.$r.url" 2>/dev/null)" ]]; then
+            # A remote section with no URL (an older enable wrote one for a
+            # missing origin): nothing to fetch from
+            git config --unset-all "remote.$r.fetch" ':refs/issue-remotes/' 2>/dev/null || true
+            continue
+        fi
+        if ! git config --get-all "remote.$r.fetch" 2>/dev/null | grep -qxF "$(gi_tracking_refspec "$r")"; then
+            git config --add "remote.$r.fetch" "$(gi_tracking_refspec "$r")"
+        fi
+        echo -e "${GREEN}✓ $r: issues fetch into refs/issue-remotes/$r/${NC}"
+    done
+    [[ ${#remotes[@]} -eq 0 ]] && echo -e "${YELLOW}⚠️  No remotes yet: rerun setup-sync enable after adding one${NC}"
+
+    # The dependency index is local now; an old synced copy is never read
+    git update-ref -d "$GI_LEGACY_EDGE_REF" 2>/dev/null || true
     
     echo ""
     echo -e "${GREEN}🎉 Automatic git notes sync is now enabled!${NC}"
@@ -1354,6 +1530,12 @@ setup_sync_disable() {
         fi
     fi
     
+    # Remove the tracking refspecs enable added
+    local r
+    for r in $(git remote); do
+        git config --unset-all "remote.$r.fetch" ':refs/issue-remotes/' 2>/dev/null || true
+    done
+
     # Disable sync in git config
     git config git-issue.sync.enabled false
     echo -e "${GREEN}✓ Disabled automatic notes sync in git config${NC}"
@@ -1362,7 +1544,7 @@ setup_sync_disable() {
     echo -e "${GREEN}✓ Automatic git notes sync has been disabled${NC}"
     echo ""
     echo "You can manually sync notes with:"
-    echo "  git fetch origin 'refs/notes/*:refs/notes/*'"
+    echo "  git fetch origin '+refs/notes/issue-*:refs/issue-remotes/origin/issue-*'"
     echo "  git push origin 'refs/notes/issue-*'"
 }
 
@@ -1375,9 +1557,12 @@ setup_sync_status() {
     local post_merge=false pre_push=false auto_fetch=false
     [[ -f "$hooks_dir/post-merge" && -x "$hooks_dir/post-merge" ]] && post_merge=true
     [[ -f "$hooks_dir/pre-push"   && -x "$hooks_dir/pre-push"   ]] && pre_push=true
-    if git config --get-regexp "remote\..*\.fetch" 2>/dev/null | grep -q "refs/notes"; then
-        auto_fetch=true
-    fi
+    local unsafe_fetch=false fetch_specs
+    fetch_specs=$(git config --get-regexp 'remote\..*\.fetch' 2>/dev/null || true)
+    grep -q ':refs/issue-remotes/' <<< "$fetch_specs" && auto_fetch=true
+    # A refspec whose destination is refs/notes/ writes the remote's issues
+    # over local ones (the forced one older versions installed)
+    grep -qE "$GI_UNSAFE_FETCH_RE" <<< "$fetch_specs" && unsafe_fetch=true
     local note_count=$(git for-each-ref --format="%(refname)" 'refs/notes/issue-*' 2>/dev/null | wc -l | tr -d ' ')
 
     if [[ -n "${GIT_ISSUE_PORCELAIN:-}" ]]; then
@@ -1386,6 +1571,7 @@ setup_sync_status() {
         printf 'pre-push-hook\t%s\n'   "$pre_push"
         printf 'auto-fetch\t%s\n'      "$auto_fetch"
         printf 'issue-notes\t%s\n'     "$note_count"
+        printf 'unsafe-fetch\t%s\n'    "$unsafe_fetch"
         return 0
     fi
 
@@ -1401,6 +1587,10 @@ setup_sync_status() {
     echo "Pre-push hook: $mark_pp"
     echo "Notes auto-fetch: $mark_af"
     echo "Issue notes: $note_count"
+    if [[ "$unsafe_fetch" == true ]]; then
+        echo -e "${RED}Unsafe: a fetch refspec writes into refs/notes/, so fetch overwrites local issues${NC}"
+        echo "Run: git issue setup-sync enable"
+    fi
     echo ""
     if [[ "$sync_enabled" == "true" && "$post_merge" == true && "$pre_push" == true ]]; then
         echo -e "${GREEN}✓ Automatic sync is fully configured and enabled${NC}"
@@ -1562,7 +1752,7 @@ import_single_issue() {
     fi
 
     # Write issue data
-    if write_issue_data "$id" "$data"; then
+    if write_issue_data "$id" "$data" ""; then
         local title=$(trim_ws "$(echo "$data" | grep "^title:" | head -1 | cut -d' ' -f2-)")
         echo -e "${GREEN}✓ Imported issue #$id: $title${NC}" >&2
         return 0
@@ -1664,21 +1854,14 @@ EOF
 }
 
 # Add comment to issue
-add_comment() {
-    local id=$1
-    local comment="${@:2}"
-    local timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-    local author=$(get_git_user)
-    
-    if ! read_issue_data "$id" >/dev/null 2>&1; then
-        echo -e "${RED}Issue #$id not found${NC}" >&2
-        return 1
-    fi
-    
+# add_comment's edit: <data> <timestamp> <author> <comment> -> new document
+_tx_add_comment() {
+    local data="$1" timestamp="$2" author="$3" comment="$4"
+    local updated_data
     # Get current data and append comment under ## Comments marker. The note
     # is canonicalized to format 2 first so the folded record we append is
     # read back under the format-2 rule, not the legacy one.
-    data=$(_gi_to_format_2 "$(read_issue_data "$id")")
+    data=$(_gi_to_format_2 "$data")
 
     # The comment record is folded: continuation lines carry one leading
     # space so a line beginning with "[" or "## " cannot be mistaken for a
@@ -1695,7 +1878,21 @@ add_comment() {
 [$timestamp] $author: $(gi_fold "$comment")"
     fi
 
-    write_issue_data "$id" "$updated_data"
+    printf '%s\n' "$updated_data"
+}
+
+add_comment() {
+    local id=$1
+    local comment="${@:2}"
+    local timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    local author=$(get_git_user)
+    
+    if ! read_issue_data "$id" >/dev/null 2>&1; then
+        echo -e "${RED}Issue #$id not found${NC}" >&2
+        return 1
+    fi
+    
+    gi_edit "$id" _tx_add_comment "$timestamp" "$author" "$comment" || return $?
     
     echo -e "${GREEN}✓ Added comment to issue #$id${NC}"
 }
@@ -1983,35 +2180,387 @@ handle_commit_with_trailers() {
 # ==========================================
 
 # ==========================================
-# EDGE INDEX (refs/notes/dep-graph)
+# EDGE INDEX (refs/issue-local/dep-graph)
 # ==========================================
 
-# Read the edge index from refs/notes/dep-graph
-read_edge_index() {
-    local ref="refs/notes/dep-graph"
-    local tree_hash
-    tree_hash=$(git cat-file -p "$ref" 2>/dev/null | grep "^tree" | cut -d' ' -f2)
-    if [[ -z "$tree_hash" ]]; then
+# Read the edge index (GI_EDGE_REF)
+# ---------------------------------------------------------------------------
+# SYNC: integrate each issue with a remote's copy (refs/issue-remotes/<r>/)
+# ---------------------------------------------------------------------------
+
+# The remotes whose fetch refspec fills a tracking namespace
+gi_sync_remotes() {
+    git config --get-regexp 'remote\..*\.fetch' 2>/dev/null \
+        | awk '$2 ~ /:refs\/issue-remotes\// { r = $1; sub(/^remote\./, "", r); sub(/\.fetch$/, "", r); print r }' \
+        | sort -u
+}
+
+# _gi_merge_commit <id> <local> <remote> <message> <conflicts> [field=value...]:
+# merge the two commits' documents against their merge base, with the given
+# values written over conflicting fields. Prints the merge commit (parents
+# local, remote) and exits 0; exits 1 with the conflicts left in <conflicts>
+# when a conflicting field has no value.
+_gi_merge_commit() {
+    local id="$1" local_c="$2" remote_c="$3" message="$4" conflicts="$5"; shift 5
+    local base d merged rc
+    base=$(git merge-base "$local_c" "$remote_c") || return 2
+    d=$(mktemp -d "${TMPDIR:-/tmp}/git-issue-sync.XXXXXX") || return 2
+    read_issue_at "$base" > "$d/base"
+    read_issue_at "$local_c" > "$d/local"
+    read_issue_at "$remote_c" > "$d/remote"
+    rc=0; merged=$(gi_merge_docs "$d/base" "$d/local" "$d/remote" "$conflicts") || rc=$?
+    rm -f "$d/base" "$d/local" "$d/remote"; rmdir "$d"
+    if [[ $rc -eq 1 && $# -gt 0 ]]; then
+        merged=$(_gi_resolve_fields "$merged" "$conflicts" "$@") || return 1
+        rc=0
+    fi
+    [[ $rc -eq 0 ]] || return $rc
+    local blob tree
+    blob=$(printf '%s\n' "$merged" | git hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\tissue\n' "$blob" | git mktree)
+    git commit-tree "$tree" -p "$local_c" -p "$remote_c" -m "$message" </dev/null
+}
+
+# gi_issue_conflicts <remote> <id> <conflicts>: exit 1 (conflicts written)
+# when the issue has diverged from the remote's copy and they don't merge
+# cleanly, 2 when the two share no history, else 0
+gi_issue_conflicts() {
+    local r="$1" id="$2" conflicts="$3" local_c remote_c base
+    : > "$conflicts"
+    local_c=$(gi_ref_commit "$id")
+    remote_c=$(git rev-parse -q --verify "$(gi_tracking_ref "$r" "$id")^{commit}" 2>/dev/null)
+    [[ -n "$local_c" && -n "$remote_c" && "$local_c" != "$remote_c" ]] || return 0
+    git merge-base --is-ancestor "$local_c" "$remote_c" 2>/dev/null && return 0
+    git merge-base --is-ancestor "$remote_c" "$local_c" 2>/dev/null && return 0
+    base=$(git merge-base "$local_c" "$remote_c") || return 2
+    local d rc
+    d=$(mktemp -d "${TMPDIR:-/tmp}/git-issue-sync.XXXXXX") || return 2
+    read_issue_at "$base" > "$d/base"; read_issue_at "$local_c" > "$d/local"; read_issue_at "$remote_c" > "$d/remote"
+    rc=0; gi_merge_docs "$d/base" "$d/local" "$d/remote" "$conflicts" >/dev/null || rc=$?
+    rm -f "$d/base" "$d/local" "$d/remote"; rmdir "$d"
+    return $rc
+}
+
+# _gi_diverged [<id>]: "<remote> <id>" for each issue whose local ref and a
+# remote's copy have both moved on (neither contains the other). One
+# for-each-ref over both namespaces, then one ancestry check per issue that
+# differs, so the cost follows the differing issues, not all of them.
+_gi_diverged() {
+    local only="${1:-}" r id local_c remote_c
+    while read -r r id local_c remote_c; do
+        [[ -n "$only" && "$id" != "$only" ]] && continue
+        git merge-base --is-ancestor "$local_c" "$remote_c" 2>/dev/null && continue
+        git merge-base --is-ancestor "$remote_c" "$local_c" 2>/dev/null && continue
+        echo "$r $id"
+    done < <(git for-each-ref --format='%(refname) %(objectname)' 'refs/notes/issue-*' 'refs/issue-remotes/*/issue-*' 2>/dev/null \
+             | awk '
+                 index($1, "refs/issue-remotes/") == 1 {
+                     rest = substr($1, 20); i = index(rest, "/issue-")
+                     n++; rr[n] = substr(rest, 1, i - 1); rid[n] = substr(rest, i + 7); rsha[n] = $2; next }
+                 { id = $1; sub(/^refs\/notes\/issue-/, "", id); local_[id] = $2 }
+                 END { for (i = 1; i <= n; i++)
+                         if ((rid[i] in local_) && local_[rid[i]] != rsha[i]) print rr[i], rid[i], local_[rid[i]], rsha[i] }')
+}
+
+# "<remote> <id>" for each issue in conflict or colliding with a remote
+gi_conflicted() {
+    local r id f
+    f=$(mktemp "${TMPDIR:-/tmp}/git-issue-conflicts.XXXXXX")
+    while read -r r id; do
+        [[ -z "$id" ]] && continue
+        gi_issue_conflicts "$r" "$id" "$f" || echo "$r $id"
+    done < <(_gi_diverged "$@")
+    rm -f "$f"
+}
+
+# The conflict block show prints above an issue: per remote, one
+# "field: local | remote" line per conflicting field
+_gi_show_conflicts() {
+    local id="$1" r f rc
+    f=$(mktemp "${TMPDIR:-/tmp}/git-issue-conflicts.XXXXXX")
+    while read -r r _; do
+        [[ -z "$r" ]] && continue
+        rc=0; gi_issue_conflicts "$r" "$id" "$f" || rc=$?
+        [[ $rc -eq 0 ]] && continue
+        echo -e "${RED}Conflict with $r:${NC}"
+        if [[ $rc -eq 2 ]]; then
+            echo "  id collision: $r has a different issue with this id"
+        else
+            awk '
+                /^field: / { if (k != "") print "  " k ": " l " | " r; k = substr($0, 8); l = r = ""; side = ""; next }
+                /^local:/  { l = substr($0, 7); sub(/^ /, "", l); side = "l"; next }
+                /^remote:/ { r = substr($0, 8); sub(/^ /, "", r); side = "r"; next }
+                /^ / { if (side == "l") l = l " " substr($0, 2); else r = r " " substr($0, 2); next }
+                END { if (k != "") print "  " k ": " l " | " r }' "$f"
+            echo "  Resolve with: git issue resolve $id <field>=<value>..."
+        fi
         echo ""
+    done < <(_gi_diverged "$id")
+    rm -f "$f"
+}
+
+# _gi_resolve_fields <document> <conflicts> <field=value>...: the document
+# with each given field set to its value; exit 1 naming any conflicting
+# field left without one
+_gi_resolve_fields() {
+    local doc="$1" conflicts="$2"; shift 2
+    local missing="" f pair given=" "
+    for pair in "$@"; do given="$given${pair%%=*} "; done
+    for f in $(sed -n 's/^field: //p' "$conflicts"); do
+        [[ "$given" == *" $f "* ]] || missing="$missing $f"
+    done
+    if [[ -n "$missing" ]]; then
+        echo -e "${RED}Error: unresolved fields:$missing${NC}" >&2
+        return 1
+    fi
+    for pair in "$@"; do
+        local k="${pair%%=*}" v="${pair#*=}"
+        [[ "$k" != "description" ]] && v=$(gi_single_line "$v")
+        doc=$(printf '%s\n' "$doc" | awk -v k="$k" -v v="$(gi_fold "$v")" '
+            BEGIN { head = 1 }
+            head && $0 == "" { if (!done) print k ": " v; head = 0; print; next }
+            head && skip && /^ / { next }
+            head { skip = 0 }
+            head && index($0, k ":") == 1 { print k ": " v; done = 1; skip = 1; next }
+            { print }
+            END { if (head && !done) print k ": " v }')
+    done
+    printf '%s\n' "$doc"
+}
+
+# git issue resolve <id> [--remote <r>] <field>=<value>...: merge an issue
+# in conflict with a remote's copy, taking the given value for each
+# conflicting field. Exits 2 when a conflicting field has no value.
+resolve_issue() {
+    local id="" r="" pairs=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --remote) r="$2"; shift 2 ;;
+            --remote=*) r="${1#--remote=}"; shift ;;
+            *=*) pairs+=("$1"); shift ;;
+            *) [[ -z "$id" ]] && id="$1" || { echo -e "${RED}Error: unexpected argument '$1'${NC}" >&2; return 1; }; shift ;;
+        esac
+    done
+    if [[ -z "$id" ]]; then
+        echo "Usage: git issue resolve <id> [--remote <remote>] <field>=<value>..." >&2
+        return 1
+    fi
+    issue_exists "$id" || { echo -e "${RED}Error: Issue #$id not found${NC}" >&2; return 1; }
+    if [[ -z "$r" ]]; then
+        local remotes
+        remotes=$(gi_conflicted "$id" | awk '{print $1}')
+        if [[ -z "$remotes" ]]; then
+            echo "Issue #$id has no conflict to resolve"
+            return 0
+        fi
+        if [[ $(printf '%s\n' "$remotes" | wc -l | tr -d ' ') -gt 1 ]]; then
+            echo -e "${RED}Error: #$id conflicts with several remotes ($(echo $remotes)); pass --remote${NC}" >&2
+            return 1
+        fi
+        r="$remotes"
+    fi
+    local conflicts rc local_c remote_c merge_c
+    conflicts=$(mktemp "${TMPDIR:-/tmp}/git-issue-conflicts.XXXXXX")
+    rc=0; gi_issue_conflicts "$r" "$id" "$conflicts" || rc=$?
+    if [[ $rc -eq 2 ]]; then
+        rm -f "$conflicts"
+        echo -e "${RED}Error: #$id and $r's copy are different issues with the same id${NC}" >&2
+        return 1
+    fi
+    if [[ $rc -eq 0 ]]; then
+        rm -f "$conflicts"
+        echo "Issue #$id has no conflict with $r to resolve"
         return 0
     fi
+    local_c=$(gi_ref_commit "$id")
+    remote_c=$(git rev-parse -q --verify "$(gi_tracking_ref "$r" "$id")^{commit}")
+    local fields
+    fields=$(sed -n 's/^field: //p' "$conflicts" | tr '\n' ' ' | sed 's/ $//')
+    if ! merge_c=$(_gi_merge_commit "$id" "$local_c" "$remote_c" "Merge issue $id from $r (resolved: $fields)" "$conflicts" ${pairs[@]+"${pairs[@]}"}); then
+        rm -f "$conflicts"
+        [[ ${#pairs[@]} -eq 0 ]] && echo -e "${RED}Error: unresolved fields: $fields${NC}" >&2
+        return 2
+    fi
+    rm -f "$conflicts"
+    if ! git update-ref "$(get_issue_ref "$id")" "$merge_c" "$local_c" 2>/dev/null; then
+        echo -e "${RED}Error: #$id changed while resolving; run resolve again${NC}" >&2
+        return $GI_STALE
+    fi
+    gi_reindex_issues "$id"
+    echo -e "${GREEN}✓ Resolved #$id with $r ($fields)${NC}"
+}
+
+_gi_title_at() { read_issue_at "$1" 2>/dev/null | sed -n 's/^title: //p' | head -1; }
+
+# gi_integrate <remote>: bring every issue that differs from the remote's
+# copy up to date. One line per issue changed or flagged:
+#   new <id> | fast-forward <id> | merged <id> | conflict <id> <field>... |
+#   collision <id> "<local title>" "<remote title>"
+# The ids it changed go to GI_INTEGRATED. Exits 1 if any issue is in
+# conflict or collides, else 0.
+gi_integrate() {
+    local r="$1" status=0 id local_c remote_c
+    GI_INTEGRATED=()
+    while read -r id local_c remote_c; do
+        [[ -z "$id" ]] && continue
+        local attempt
+        for attempt in 1 2; do
+            if [[ "$local_c" == "-" ]]; then
+                git update-ref "$(get_issue_ref "$id")" "$remote_c" "$GI_ZERO_OID" 2>/dev/null || { local_c=$(gi_ref_commit "$id"); continue; }
+                echo "new $id"; GI_INTEGRATED+=("$id"); break
+            fi
+            if git merge-base --is-ancestor "$remote_c" "$local_c" 2>/dev/null; then
+                break  # local is ahead: push sends it
+            fi
+            if git merge-base --is-ancestor "$local_c" "$remote_c" 2>/dev/null; then
+                git update-ref "$(get_issue_ref "$id")" "$remote_c" "$local_c" 2>/dev/null || { local_c=$(gi_ref_commit "$id"); continue; }
+                echo "fast-forward $id"; GI_INTEGRATED+=("$id"); break
+            fi
+            if ! git merge-base "$local_c" "$remote_c" >/dev/null 2>&1; then
+                echo "collision $id \"$(_gi_title_at "$local_c")\" \"$(_gi_title_at "$remote_c")\""
+                status=1; break
+            fi
+            local conflicts merge_c
+            conflicts=$(mktemp "${TMPDIR:-/tmp}/git-issue-conflicts.XXXXXX")
+            if merge_c=$(_gi_merge_commit "$id" "$local_c" "$remote_c" "Merge issue $id from $r" "$conflicts"); then
+                rm -f "$conflicts"
+                git update-ref "$(get_issue_ref "$id")" "$merge_c" "$local_c" 2>/dev/null || { local_c=$(gi_ref_commit "$id"); continue; }
+                echo "merged $id"; GI_INTEGRATED+=("$id"); break
+            fi
+            echo "conflict $id $(sed -n 's/^field: //p' "$conflicts" | tr '\n' ' ' | sed 's/ $//')"
+            rm -f "$conflicts"
+            status=1; break
+        done
+    done < <(git for-each-ref --format='%(refname) %(objectname)' 'refs/notes/issue-*' "refs/issue-remotes/$r/issue-*" 2>/dev/null \
+             | awk -v t="refs/issue-remotes/$r/issue-" '
+                 index($1, t) == 1 { id = substr($1, length(t) + 1); remote[id] = $2; next }
+                 { id = $1; sub(/^refs\/notes\/issue-/, "", id); local_[id] = $2 }
+                 END { for (id in remote) {
+                         l = (id in local_) ? local_[id] : "-"   # test first: reading local_[id] would create it
+                         if (l != remote[id]) print id, l, remote[id]
+                       } }' \
+             | sort)
+    return $status
+}
+
+# _gi_commit_changes <commit> <parents> <subject>: the changes one commit
+# of an issue's history made, one per line. A merge commit's lines say where
+# each value came from: "(from remote)", or "(resolved)" for the fields its
+# subject lists after "resolved:".
+_gi_commit_changes() {
+    local c="$1" subject="$3" p1 p2
+    read -r p1 p2 _ <<< "$2"
+    if [[ -z "$p1" ]]; then echo "created"; return 0; fi
+    local old new
+    old=$(read_issue_at "$p1"); new=$(read_issue_at "$c")
+    [[ "$(note_format "$old")" == 1 ]] && old=$(_gi_to_format_2 "$old")
+    [[ "$(note_format "$new")" == 1 ]] && new=$(_gi_to_format_2 "$new")
+    local changes
+    changes=$(gi_diff_docs <(printf '%s\n' "$old") <(printf '%s\n' "$new"))
+    if [[ -z "$p2" ]]; then
+        [[ -n "$changes" ]] && printf '%s\n' "$changes"
+        return 0
+    fi
+    local resolved=" "
+    [[ "$subject" == *"(resolved: "* ]] && { resolved="${subject##*(resolved: }"; resolved=" ${resolved%)} "; }
+    printf '%s\n' "$changes" | awk -v resolved="$resolved" '
+        $0 == "" { next }
+        $0 == "comment" { print "comment (from remote)"; next }
+        $0 == "description changed" { print $0 (index(resolved, " description ") ? " (resolved)" : " (from remote)"); next }
+        {
+            k = substr($0, 1, index($0, ":") - 1); rest = substr($0, length(k) + 3)
+            arrow = " → "
+            if (index(rest, arrow)) v = substr(rest, index(rest, arrow) + length(arrow))
+            else if (substr(rest, 1, 2) == "+ ") v = substr(rest, 3)
+            else v = "(removed)"
+            print k ": " v (index(resolved, " " k " ") ? " (resolved)" : " (from remote)")
+        }'
+}
+
+# git issue log <id>: the issue's history, newest first. Each commit is a
+# line "<short sha> <date> <committer> <email>" followed by its changes,
+# indented two spaces. With --porcelain, one record per commit: sha, date,
+# name, email, then the changes joined by RS (\036), separated by US (\037).
+log_issue() {
+    local id="$1"
+    if [[ -z "$id" ]]; then echo "Usage: git issue log <id>" >&2; return 1; fi
+    issue_exists "$id" || { echo -e "${RED}Error: Issue #$id not found${NC}" >&2; return 1; }
+    local sha parents date name email subject changes first=1
+    while IFS=$'\t' read -r sha parents date name email subject; do
+        changes=$(_gi_commit_changes "$sha" "$parents" "$subject")
+        if [[ -n "${GIT_ISSUE_PORCELAIN:-}" ]]; then
+            printf '%s\037%s\037%s\037%s\037%s\n' "$sha" "$date" "$name" "$email" \
+                "$(printf '%s\n' "$changes" | awk '{ printf "%s%s", (NR > 1 ? "\036" : ""), $0 }')"
+            continue
+        fi
+        [[ $first -eq 1 ]] || echo ""
+        first=0
+        echo -e "${YELLOW}${sha:0:7}${NC} $date $name $email"
+        [[ -n "$changes" ]] && printf '%s\n' "$changes" | sed 's/^/  /'
+    done < <(git log --format='%H%x09%P%x09%cI%x09%cn%x09%ce%x09%s' "$(get_issue_ref "$id")")
+}
+
+# git issue sync [<remote>]: fetch each remote's issues into its tracking
+# namespace and integrate them. Default: every remote set up by setup-sync.
+sync_issues() {
+    local remotes=("$@") r status=0 changed=()
+    [[ ${#remotes[@]} -eq 0 ]] && remotes=($(gi_sync_remotes))
+    if [[ ${#remotes[@]} -eq 0 ]]; then
+        echo -e "${YELLOW}No remote fetches issues yet: run git issue setup-sync enable${NC}" >&2
+        return 1
+    fi
+    for r in "${remotes[@]}"; do
+        if git config --get-all "remote.$r.fetch" 2>/dev/null | grep -qE "$GI_UNSAFE_FETCH_RE"; then
+            echo -e "${YELLOW}⚠️  remote.$r.fetch still writes into refs/notes/, so a plain git fetch overwrites local issues: run git issue setup-sync enable${NC}" >&2
+        fi
+        # --refmap= keeps git from also applying the configured refspecs,
+        # which (in an unmigrated clone) would force-move the local issue refs
+        if ! git fetch -q --refmap= "$r" "$(gi_tracking_refspec "$r")" 2>/dev/null; then
+            echo -e "${RED}Error: could not fetch issues from $r${NC}" >&2
+            status=1; continue
+        fi
+        gi_integrate "$r" || status=1
+        changed+=(${GI_INTEGRATED[@]+"${GI_INTEGRATED[@]}"})
+    done
+    gi_reindex_issues ${changed[@]+"${changed[@]}"}
+    return $status
+}
+
+# The index is derived from issue headers, so it is local: it lives outside
+# the refs that sync pushes and fetches (refs/notes/issue-*). An index
+# another version left at refs/notes/dep-graph is never read.
+GI_EDGE_REF=refs/issue-local/dep-graph
+GI_LEGACY_EDGE_REF=refs/notes/dep-graph
+
+# The commit the index ref points at, or nothing
+_edge_commit() {
+    git rev-parse -q --verify "$GI_EDGE_REF^{commit}" 2>/dev/null || true
+}
+
+# The index's edges as of <commit> (default: the ref's current commit)
+read_edge_index() {
+    local commit="${1-$(_edge_commit)}"
+    [[ -z "$commit" ]] && { echo ""; return 0; }
     local blob_hash
-    blob_hash=$(git ls-tree "$tree_hash" 2>/dev/null | awk '$4 == "edges" {print $3}')
+    blob_hash=$(git rev-parse -q --verify "$commit:edges" 2>/dev/null)
     if [[ -z "$blob_hash" ]]; then
         # Fallback: legacy format
-        blob_hash=$(git ls-tree "$tree_hash" 2>/dev/null | tail -1 | awk '{print $3}')
+        blob_hash=$(git ls-tree "$commit" 2>/dev/null | tail -1 | awk '{print $3}')
     fi
-    if [[ -z "$blob_hash" ]]; then
-        echo ""
-        return 0
-    fi
+    [[ -z "$blob_hash" ]] && { echo ""; return 0; }
     git cat-file -p "$blob_hash" 2>/dev/null || echo ""
 }
 
-# Write content to the edge index using git plumbing
+# write_edge_index <data> <expected>: like write_issue_data, the ref moves
+# only from <expected> (empty: the ref must not exist); GI_STALE otherwise.
+# Empty <data> deletes the index.
 write_edge_index() {
-    local data="$1"
-    local ref="refs/notes/dep-graph"
+    local data="$1" expected="$2"
+    if [[ -z "$data" ]]; then
+        [[ -z "$expected" ]] && return 0
+        git update-ref -d "$GI_EDGE_REF" "$expected" 2>/dev/null || return $GI_STALE
+        return 0
+    fi
 
     local blob_hash
     blob_hash=$(echo "$data" | git hash-object -w --stdin)
@@ -2020,65 +2569,64 @@ write_edge_index() {
     tree_hash=$(printf "100644 blob %s\tedges\n" "$blob_hash" | git mktree)
 
     local commit_hash
-    local parent
-    parent=$(git rev-parse --verify "$ref" 2>/dev/null) || true
-    if [[ -n "$parent" ]]; then
-        commit_hash=$(git commit-tree "$tree_hash" -p "$parent" -m "Update edge index" </dev/null)
+    if [[ -n "$expected" ]]; then
+        commit_hash=$(git commit-tree "$tree_hash" -p "$expected" -m "Update edge index" </dev/null)
     else
         commit_hash=$(git commit-tree "$tree_hash" -m "Create edge index" </dev/null)
     fi
 
-    git update-ref "$ref" "$commit_hash"
+    git update-ref "$GI_EDGE_REF" "$commit_hash" "${expected:-$GI_ZERO_OID}" 2>/dev/null || return $GI_STALE
+}
+
+# _edit_edge_index <transform> [args...]: apply <transform> (current edges
+# as $1, prints the new edges) under write_edge_index's check. A lost race
+# is never retried as an edit: the index is derived data, so it is rebuilt
+# from the headers instead, which already carry the edit.
+_edit_edge_index() {
+    local transform="$1"; shift
+    local commit current updated
+    commit=$(_edge_commit)
+    current=$(read_edge_index "$commit")
+    updated=$("$transform" "$current" "$@") || return $?
+    [[ "$updated" == "$current" ]] && return 0
+    write_edge_index "$updated" "$commit" && return 0
+    rebuild_edge_index >/dev/null
 }
 
 # Add an edge to the index (deduplicates)
-add_edge() {
-    local from="$1"
-    local type="$2"
-    local to="$3"
-    local line="$from $type $to"
-
-    local current
-    current=$(read_edge_index)
-
-    # Check for duplicate
-    if echo "$current" | grep -qF "$line"; then
-        return 0
-    fi
-
+add_edge() { _edit_edge_index _tx_add_edge "$1 $2 $3"; }
+_tx_add_edge() {
+    local current="$1" line="$2"
     if [[ -z "$current" ]]; then
-        write_edge_index "$line"
+        printf '%s\n' "$line"
+    elif echo "$current" | grep -qxF "$line"; then
+        printf '%s\n' "$current"
     else
-        write_edge_index "${current}"$'\n'"${line}"
+        printf '%s\n' "$current" "$line"
     fi
 }
 
 # Remove an edge from the index
-remove_edge() {
-    local from="$1"
-    local type="$2"
-    local to="$3"
-    local line="$from $type $to"
-
-    local current
-    current=$(read_edge_index)
-
-    if [[ -z "$current" ]]; then
-        return 0
-    fi
-
-    local updated
-    updated=$(echo "$current" | grep -vF "$line" || true)
-
-    if [[ -z "$updated" ]]; then
-        git update-ref -d "refs/notes/dep-graph" 2>/dev/null || true
-    else
-        write_edge_index "$updated"
-    fi
+remove_edge() { _edit_edge_index _tx_remove_edge "$1 $2 $3"; }
+_tx_remove_edge() {
+    local current="$1" line="$2"
+    echo "$current" | grep -vxF "$line" || true
 }
 
 # Rebuild the entire edge index from issue headers
 rebuild_edge_index() {
+    local attempt
+    for attempt in 1 2 3 4 5; do
+        _rebuild_edge_index_once && return 0
+        [[ $? -eq $GI_STALE ]] || return 1
+    done
+    echo -e "${RED}Error: edge index kept changing; not rebuilt${NC}" >&2
+    return $GI_STALE
+}
+
+_rebuild_edge_index_once() {
+    local base
+    base=$(_edge_commit)
     local timestamp
     timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
     local edges="last_rebuilt_from: $timestamp"
@@ -2132,8 +2680,45 @@ rebuild_edge_index() {
         fi
     done
 
-    write_edge_index "$edges"
+    write_edge_index "$edges" "$base" || return $?
     echo -e "${GREEN}Edge index rebuilt at $timestamp${NC}"
+}
+
+# _gi_reindex_edges <edges> <id>...: <edges> with each id's outgoing edges
+# re-derived from its current headers (the marker line is left as is)
+_gi_reindex_edges() {
+    local edge_data="$1"; shift
+    local id
+    for id in "$@"; do
+        local data
+        data=$(read_issue_data "$id" 2>/dev/null) || continue
+
+        # Remove old edges where this issue is the source.
+        # Target-side edges belong to their source issue and are handled
+        # when that source is processed (avoids ordering issues).
+        edge_data=$(echo "$edge_data" | grep -v "^${id} " || true)
+
+        # Parse dep fields and add new edges
+        for field in blocks depends_on parent_of relates_to; do
+            local values
+            values=$(trim_ws "$(echo "$data" | grep "^${field}:" | head -1 | cut -d' ' -f2-)")
+            if [[ -n "$values" ]]; then
+                for target in $(echo "$values" | tr ',' '\n'); do
+                    target=$(trim_ws "$target")
+                    [[ -n "$target" ]] && edge_data="${edge_data}"$'\n'"${id} ${field} ${target}"
+                done
+            fi
+        done
+    done
+    printf '%s\n' "$edge_data"
+}
+
+# gi_reindex_issues <id>...: re-derive exactly these issues' edges in the
+# index, e.g. after sync changed their headers (their commit dates can be
+# older than the index's marker, so ensure_edge_index_current would skip them)
+gi_reindex_issues() {
+    [[ $# -eq 0 ]] && return 0
+    _edit_edge_index _gi_reindex_edges "$@"
 }
 
 # Incremental rebuild: check if any issue notes have changed since the
@@ -2141,8 +2726,9 @@ rebuild_edge_index() {
 # edge index.  Called before graph queries to keep the index current
 # when headers are edited outside of dep add/rm (manual edits, imports).
 ensure_edge_index_current() {
-    local edge_data
-    edge_data=$(read_edge_index)
+    local base edge_data
+    base=$(_edge_commit)
+    edge_data=$(read_edge_index "$base")
 
     # Get the last rebuild timestamp from the index
     local last_rebuilt
@@ -2169,32 +2755,12 @@ ensure_edge_index_current() {
 
     if [[ "$needs_rebuild" == "true" ]]; then
         # Re-parse only changed issues and update edges
-        for id in "${changed_ids[@]}"; do
-            local data
-            data=$(read_issue_data "$id" 2>/dev/null) || continue
-
-            # Remove old edges where this issue is the source.
-            # Target-side edges belong to their source issue and are handled
-            # when that source is processed (avoids ordering issues).
-            edge_data=$(echo "$edge_data" | grep -v "^${id} " || true)
-
-            # Parse dep fields and add new edges
-            for field in blocks depends_on parent_of relates_to; do
-                local values
-                values=$(trim_ws "$(echo "$data" | grep "^${field}:" | head -1 | cut -d' ' -f2-)")
-                if [[ -n "$values" ]]; then
-                    for target in $(echo "$values" | tr ',' '\n'); do
-                        target=$(trim_ws "$target")
-                        [[ -n "$target" ]] && edge_data="${edge_data}"$'\n'"${id} ${field} ${target}"
-                    done
-                fi
-            done
-        done
+        edge_data=$(_gi_reindex_edges "$edge_data" "${changed_ids[@]}")
 
         # Update marker and write
         edge_data=$(echo "$edge_data" | grep -v "^last_rebuilt_from:" | grep -v "^$" || true)
         edge_data="last_rebuilt_from: $(date -u +"%Y-%m-%dT%H:%M:%SZ")"$'\n'"${edge_data}"
-        write_edge_index "$edge_data"
+        write_edge_index "$edge_data" "$base" || rebuild_edge_index >/dev/null
     fi
 }
 
@@ -2226,16 +2792,17 @@ check_for_cycles() {
 # Append a value to a comma-separated header field (deduplicates)
 # Usage: append_to_field <issue_id> <field_name> <value>
 append_to_field() {
-    local id="$1"
-    local field="$2"
-    local value="$3"
-    local timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    issue_exists "$1" || { echo -e "${RED}Error: Issue #$1 not found${NC}" >&2; return 1; }
+    gi_edit "$1" _tx_append_to_field "$1" "$2" "$3"
+}
 
-    local data
-    data=$(read_issue_data "$id") || {
-        echo -e "${RED}Error: Issue #$id not found${NC}" >&2
-        return 1
-    }
+# append_to_field's edit: <data> <id> <field> <value> -> new document
+_tx_append_to_field() {
+    local data="$1"
+    local id="$2"
+    local field="$3"
+    local value="$4"
+    local timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
     # Get current field value
     local current
@@ -2249,7 +2816,7 @@ append_to_field() {
             existing=$(trim_ws "$existing")
             if [[ "$existing" == "$value" ]]; then
                 echo -e "${YELLOW}Value '$value' already exists in $field for issue #$id${NC}" >&2
-                return 0
+                printf '%s\n' "$data"; return 0
             fi
         done
         unset IFS
@@ -2272,29 +2839,30 @@ append_to_field() {
         END { if (!found && !in_body) print field, value }
     ')
 
-    write_issue_data "$id" "$updated_data"
+    printf '%s\n' "$updated_data"
 }
 
 # Remove a value from a comma-separated header field
 # Usage: remove_from_field <issue_id> <field_name> <value>
 remove_from_field() {
-    local id="$1"
-    local field="$2"
-    local value="$3"
-    local timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    issue_exists "$1" || { echo -e "${RED}Error: Issue #$1 not found${NC}" >&2; return 1; }
+    gi_edit "$1" _tx_remove_from_field "$1" "$2" "$3"
+}
 
-    local data
-    data=$(read_issue_data "$id") || {
-        echo -e "${RED}Error: Issue #$id not found${NC}" >&2
-        return 1
-    }
+# remove_from_field's edit: <data> <id> <field> <value> -> new document
+_tx_remove_from_field() {
+    local data="$1"
+    local id="$2"
+    local field="$3"
+    local value="$4"
+    local timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
     # Get current field value
     local current
     current=$(trim_ws "$(echo "$data" | grep "^${field}:" | head -1 | cut -d' ' -f2-)")
 
     if [[ -z "$current" ]]; then
-        return 0  # Nothing to remove
+        printf '%s\n' "$data"; return 0  # Nothing to remove
     fi
 
     # Filter out the value
@@ -2336,7 +2904,7 @@ remove_from_field() {
         ')
     fi
 
-    write_issue_data "$id" "$updated_data"
+    printf '%s\n' "$updated_data"
 }
 
 # Cascade unblock: when an issue is marked done, check all its dependents
@@ -3152,8 +3720,9 @@ migrate_status() {
     for ref in $(git for-each-ref --format="%(refname)" refs/notes/issue-* 2>/dev/null | sort); do
         local id
         id=$(echo "$ref" | sed 's|refs/notes/issue-||')
-        local data
-        data=$(read_issue_data "$id" 2>/dev/null) || continue
+        local data commit
+        commit=$(gi_ref_commit "$id")
+        data=$(read_issue_at "$commit" 2>/dev/null) || continue
 
         # Skip if already migrated (has status: field)
         if echo "$data" | grep -q "^status:"; then
@@ -3174,7 +3743,10 @@ migrate_status() {
             -e 's/^state: done$/status: closed/' \
             -e 's/^state: /status: /')
 
-        write_issue_data "$id" "$new_data"
+        if ! write_issue_data "$id" "$new_data" "$commit"; then
+            echo -e "${YELLOW}  #$id changed during migration; skipped (rerun to migrate it)${NC}" >&2
+            continue
+        fi
         migrated=$((migrated + 1))
         echo "  Migrated #$id"
     done
@@ -3193,8 +3765,9 @@ migrate_format() {
     for ref in $(git for-each-ref --format="%(refname)" refs/notes/issue-* 2>/dev/null | sort); do
         local id
         id=$(echo "$ref" | sed 's|refs/notes/issue-||')
-        local data
-        data=$(read_issue_data "$id" 2>/dev/null) || continue
+        local data commit
+        commit=$(gi_ref_commit "$id")
+        data=$(read_issue_at "$commit" 2>/dev/null) || continue
 
         # Detect old format: has a ^---$ line
         if ! echo "$data" | grep -q "^---$"; then
@@ -3236,7 +3809,10 @@ $desc_value"
 $comments"
         fi
 
-        write_issue_data "$id" "$new_data"
+        if ! write_issue_data "$id" "$new_data" "$commit"; then
+            echo -e "${YELLOW}  #$id changed during migration; skipped (rerun to migrate it)${NC}" >&2
+            continue
+        fi
         migrated=$((migrated + 1))
         echo "  Migrated #$id"
     done
@@ -3614,7 +4190,10 @@ updated: $timestamp
 author: $author
 assignee:
 hash_source: manual"
-        write_issue_data "$manual_id" "$issue_data"
+        write_issue_data "$manual_id" "$issue_data" "" || {
+            echo -e "${RED}Issue #$manual_id already exists${NC}" >&2
+            exit 1
+        }
         if [[ -n "${GIT_ISSUE_PORCELAIN:-}" ]]; then
             printf '%s\n' "$manual_id"
         else
@@ -3715,7 +4294,20 @@ hash_source: manual"
         scan_commits_for_issues "$@"
         ;;
     setup-sync)
-        setup_sync "$2"
+        shift
+        setup_sync "$@"
+        ;;
+    sync)
+        shift
+        sync_issues "$@"
+        ;;
+    resolve)
+        shift
+        resolve_issue "$@"
+        ;;
+    log)
+        shift
+        log_issue "$@"
         ;;
     import)
         shift
