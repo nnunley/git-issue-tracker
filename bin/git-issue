@@ -2777,23 +2777,30 @@ ensure_edge_index_current() {
 
     [[ "$stored" == "$current" ]] && return 0
 
+    # One comm over both snapshots, sorted the same way, rather than a grep per
+    # ref: per-ref forks made `deps` after a single edit scale with the number
+    # of issues.
+    local stored_sorted current_sorted
+    stored_sorted=$(printf '%s\n' "$stored" | sed '/^$/d' | LC_ALL=C sort)
+    current_sorted=$(printf '%s\n' "$current" | sed '/^$/d' | LC_ALL=C sort)
+
+    # New refs and refs whose object ID moved
     local changed_ids=()
-    local ref oid
-    while read -r ref oid; do
-        [[ -z "$ref" ]] && continue
-        if ! grep -qxF "$ref $oid" <<< "$stored"; then
-            changed_ids+=("${ref#refs/notes/issue-}")
-        fi
-    done <<< "$current"
+    local ref
+    while read -r ref _; do
+        [[ -n "$ref" ]] && changed_ids+=("${ref#refs/notes/issue-}")
+    done < <(LC_ALL=C comm -13 <(echo "$stored_sorted") <(echo "$current_sorted"))
 
     # Deleted refs keep no headers to re-parse, so drop their edges here
-    while read -r ref oid; do
-        [[ -z "$ref" ]] && continue
-        if ! grep -q "^${ref} " <<< "$current"; then
-            local gone="${ref#refs/notes/issue-}"
-            edge_data=$(echo "$edge_data" | grep -v "^${gone} " || true)
-        fi
-    done <<< "$stored"
+    local gone
+    gone=$(LC_ALL=C comm -23 \
+        <(cut -d' ' -f1 <<< "$stored_sorted" | LC_ALL=C sort) \
+        <(cut -d' ' -f1 <<< "$current_sorted" | LC_ALL=C sort) \
+        | sed -n 's|^refs/notes/issue-||p')
+    if [[ -n "$gone" ]]; then
+        edge_data=$(awk 'NR == FNR { g[$1]; next } !($1 in g)' \
+            <(echo "$gone") <(echo "$edge_data"))
+    fi
 
     if [[ ${#changed_ids[@]} -gt 0 ]]; then
         edge_data=$(_gi_reindex_edges "$edge_data" "${changed_ids[@]}")

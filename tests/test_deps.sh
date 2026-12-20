@@ -706,6 +706,34 @@ test_incremental_picks_up_backdated_ref() {
     assert_contains "relates_to" "$output" "deps reports the backdated relation type"
 }
 
+# dep add writes the index without a snapshot of its own, carrying the stored
+# one forward. Stamping the current snapshot there instead would mark a note
+# that changed before the dep add, and was never parsed, as already indexed.
+test_dep_add_carries_snapshot_forward() {
+    local a b c d
+    a=$(create_test_issue "Carry-forward A")
+    b=$(create_test_issue "Carry-forward B")
+    c=$(create_test_issue "Carry-forward C")
+    d=$(create_test_issue "Carry-forward D")
+
+    git issue dep rebuild >/dev/null 2>&1
+
+    GIT_COMMITTER_DATE="2020-01-01T00:00:00Z" GIT_AUTHOR_DATE="2020-01-01T00:00:00Z" \
+        git issue update "$c" --relates-to="$d" >/dev/null 2>&1
+    git issue dep add "$a" blocks "$b" >/dev/null 2>&1
+
+    local output
+    output=$(git issue deps 2>/dev/null)
+    assert_contains "$c" "$output" "deps sees a backdated edit made before dep add"
+    assert_contains "$a" "$output" "deps sees the dep add itself"
+
+    GIT_COMMITTER_DATE="2020-01-01T00:00:00Z" GIT_AUTHOR_DATE="2020-01-01T00:00:00Z" \
+        git issue update "$b" --relates-to="$d" >/dev/null 2>&1
+    output=$(git issue deps 2>/dev/null)
+    assert_contains "#$b (Carry-forward B) -[relates_to]->" "$output" \
+        "deps sees a backdated edit made after dep add"
+}
+
 # A deleted note ref leaves no headers to re-parse, so its edges must be
 # dropped from the index rather than kept until the next full rebuild.
 test_incremental_drops_edges_of_deleted_ref() {
@@ -828,6 +856,7 @@ main() {
     run_test "dep rebuild matches incremental index" test_dep_rebuild_matches_incremental
     run_test "incremental index picks up backdated refs" test_incremental_picks_up_backdated_ref
     run_test "incremental index drops edges of deleted refs" test_incremental_drops_edges_of_deleted_ref
+    run_test "dep add carries the index snapshot forward" test_dep_add_carries_snapshot_forward
 
     echo ""
     echo "================================="
