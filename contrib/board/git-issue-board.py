@@ -78,7 +78,9 @@ def read_issues(clone):
         rec["author"] = fields.get("author", "")
         rec["created"] = fields.get("created", "")
         show = gi(clone, "show", iid)
-        rec["comments"] = show.split("Comments:\n---------\n", 1)[1].strip() if "Comments:\n" in show else ""
+        # partition, not split()[1]: a description line "Comments:" without the
+        # underline used to pass the guard and then raise IndexError.
+        rec["comments"] = show.partition("Comments:\n---------\n")[2].strip()
     return issues
 
 

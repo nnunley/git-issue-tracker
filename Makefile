@@ -6,7 +6,7 @@ SHAREDIR = $(DESTDIR)$(PREFIX)/share/git-issue
 MAN1DIR = $(DESTDIR)$(PREFIX)/share/man/man1
 MAN8DIR = $(DESTDIR)$(PREFIX)/share/man/man8
 
-.PHONY: install uninstall test test-deps test-content-safety test-dispatch test-layout test-flags test-registry bench-deps clean install-mcp uninstall-mcp test-mcp build-mcp clean-mcp
+.PHONY: install uninstall test test-board test-deps test-content-safety test-dispatch test-layout test-flags test-registry bench-deps clean install-mcp uninstall-mcp test-mcp build-mcp clean-mcp
 
 install:
 	@echo "Installing git-issue..."
@@ -126,6 +126,10 @@ test-emacs-core: ## Run the Elisp core ERT suite (Emacs only, no magit)
 test-emacs-ui: ## Run the magit UI ERT suite (downloads magit into a scratch dir)
 	chmod +x contrib/emacs/test/run-ui-tests.sh
 	./contrib/emacs/test/run-ui-tests.sh
+
+# Not in test-all: it needs python3, which the minimal CI images may lack.
+test-board: ## Run the contrib/board viewer tests (needs python3)
+	python3 contrib/board/test_git_issue_board.py
 
 bench-deps:
 	@echo "Running dependency benchmark..."

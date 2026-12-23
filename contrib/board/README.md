@@ -37,3 +37,6 @@ directory) and open it over the LAN or a tailnet.
 
 Known edge: the renderer runs one `export` per issue because `export` with no
 ids prints nothing in 1.0.0-rc6 (#3); about 0.1 s per issue.
+
+Tests: `make test-board` (needs `python3`) renders scratch repositories with the
+git-issue in this checkout's `bin/`.
